@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<title>JCL Analyser</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f9;color:#142c45;font:15px/1.5 system-ui}
+main{width:min(1150px,94%);margin:4vh auto}header,nav,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h1{font-size:32px;letter-spacing:-1px;margin:0 auto 0 0}b{color:#067668}p{color:#50657a}
+section{background:white;padding:20px;border:1px solid #dae2ec;border-radius:14px;margin:22px 0}
+textarea{width:100%;background:#10283f;color:#d8fff7;border:0;border-radius:8px;padding:15px;font:14px/1.55 monospace;margin-bottom:10px;white-space:pre}
+button,input{font:inherit;border:1px solid #ccd8e2;padding:8px 14px;border-radius:7px;background:white;color:inherit}
+button{cursor:pointer;font-weight:600}button:hover{background:#e1f6f1}#run,[aria-pressed=true]{background:#076e63;color:white;border-color:#076e63}
+#filter{margin-right:auto;max-width:100%}#status{margin-left:auto;color:#50657a}
+.scroll{overflow:auto;max-height:55vh}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}
+th,td{padding:11px;border-bottom:1px solid #dee6ed}th{position:sticky;top:0;background:#edf3f8}td{font:14px monospace}tr:hover{background:#f4fbfa}
+</style>
+<main>
+<header><h1><b>//</b> JCL Analyser</h1><b>Offline · Local files only</b></header>
+<p>Paste JCL or open multiple text files. Each import replaces the current analysis.</p>
+<section>
+<textarea rows="8" id="source" aria-label="JCL source" autocomplete="off" spellcheck="false" placeholder="//MYJOB JOB ..."></textarea>
+<div class="row">
+<button id="run">Analyse text</button><button id="open">Open files</button><input type="file" multiple hidden id="files">
+<button id="demo">Load example</button><button id="clear">Clear</button><span role="status" id="status"></span>
+</div></section>
+<section><nav id="tabs"></nav>
+<p id="hint"></p>
+<div class="row"><input type="search" placeholder="Filter this table" aria-label="Filter this table" id="filter"><span id="count"></span><button id="csv">Export CSV</button></div>
+<br><div class="scroll"><table id="report"></table></div></section>
+<p>Static inventory only. Verify inferred links against the scheduler. Procedures and INCLUDE members are not expanded.</p>
+</main>
+<script>
+'use strict';
+// Split only at top-level commas. A blank outside quotes starts a comment.
+function fields(text) {
+  let quote=false, depth=0, part='', parts=[];
+  for(const c of text.trimStart()){
+    if(c==="'") quote=!quote;
+    if(!quote){
+      if(/\s/.test(c)) break;
+      if(c==='(') depth++;
+      if(c===')') depth--;
+      if(c===',' && depth===0){ parts.push(part); part=''; continue; }
+    }
+    part+=c;
+  }
+  parts.push(part);
+  return parts;
+}
+function analyse(files){
+  const Jobs=[],Steps=[],DDs=[],Links=[],Review=[];
+  const producers=new Map(), references=[];
+  for(const [File,source] of files){
+    let job=null, Step='', DD='', data=null, proc=false;
+    const lines=source.replace(/^\uFEFF/,'').split(/\r\n?|\n/);
+    const warn=(Line,Issue)=>Review.push({File,Line,Issue});
+    for(let i=0;i<lines.length;i++){
+      const Line=i+1, raw=lines[i];
+      if(data){
+        if(raw.startsWith(data.end)){data=null;continue}
+        if(!data.star || !raw.startsWith('//')) continue;
+        data=null;
+      }
+      if(!raw.startsWith('//') || raw.startsWith('//*')) continue;
+      const match=raw.slice(2,71).toUpperCase().match(/^(\S*)\s+(\S+)\s*(.*)$/);
+      if(!match) continue;
+      const [,name,op,operand]=match;
+      let text=fields(operand).join(',');
+      while(text.endsWith(',')){
+        while(lines[i+1]?.startsWith('//*')) i++;
+        const next=lines[i+1]?.slice(0,71).match(/^\/\/\s+(\S.*)$/);
+        if(!next || /^(EXEC|DD|JOB)\b/i.test(next[1])){warn(Line,'Incomplete continuation');break}
+        i++;
+        text+=fields(next[1].toUpperCase()).join(',');
+      }
+      const args=fields(text);
+      const get=k=>args.find(x=>x.startsWith(k+'='))?.slice(k.length+1) || '';
+      if(op==='DD' && ['*','DATA'].includes(args[0])){
+        data={star:args[0]==='*'&&!get('DLM'),end:get('DLM').replaceAll("'","")||'/*'};
+      }
+      if(op==='JOB'){
+        job={Job:name,Steps:0,File,Line}; Jobs.push(job);
+        Step=DD='';proc=false;continue;
+      }
+      if(op==='PROC'){proc=true;warn(Line,'Procedure definition skipped');continue}
+      if(op==='PEND'){proc=false;continue}
+      if(proc) continue;
+      if(op==='INCLUDE'){warn(Line,'INCLUDE skipped');continue}
+      if(!['EXEC','DD'].includes(op)) continue;
+      const Job=job?.Job||'(fragment)';
+      if(op==='EXEC'){
+        Step=name||'@'+Line; DD='';
+        if(job) job.Steps++;
+        const Target=get('PGM')||get('PROC')||args[0];
+        if(!Target) warn(Line,'Missing EXEC target');
+        Steps.push({Job,Step,Type:get('PGM')?'PGM':'PROC',Target,COND:get('COND'),File,Line});
+        continue;
+      }
+      DD=name||DD;
+      const Dataset=(get('DSN')||get('DSNAME')).replace(/^'|'$/g,'');
+      const DISP=get('DISP');
+      const Kind=Dataset?'Dataset':data?'In-stream':get('SYSOUT')?'SYSOUT':args[0]==='DUMMY'?'DUMMY':'Other';
+      DDs.push({Job,Step,DD,Dataset,DISP,Kind,File,Line});
+      if(!job||!Dataset||/[&*]|\([+-]?\d+\)$/.test(Dataset)) continue;
+      const [status,normal]=DISP.replace(/[()]/g,'').split(',');
+      const ref={job,Step,Dataset,Line};
+      if(status==='NEW' && ['CATLG','KEEP'].includes(normal)){
+        if(!producers.has(Dataset)) producers.set(Dataset,[]);
+        producers.get(Dataset).push(ref);
+      }
+      if(['SHR','OLD'].includes(status)) references.push(ref);
+    }
+    if(!job) warn(1,'No JOB card found. Check encoding or fragment.');
+    if(proc) warn(lines.length,'Missing PEND');
+  }
+  for(const r of references){
+    for(const p of producers.get(r.Dataset)||[]){
+      if(p.job===r.job) continue;
+      if(Links.length===10000){
+        Review.push({File:'All',Line:'',Issue:'Links limited to 10,000'});
+        return {Jobs,Steps,DDs,Links,Review};
+      }
+      Links.push({Producer:p.job.Job,From:p.Step,Dataset:r.Dataset,Reference:r.job.Job,To:r.Step,
+        Source:p.job.File+':'+p.Line,Destination:r.job.File+':'+r.Line});
+    }
+  }
+  return {Jobs,Steps,DDs,Links,Review};
+}
+</script>
+<script>
+const el=id=>document.getElementById(id);
+const example=["//BUILD JOB CLASS=A","//COPY EXEC PGM=IEBGENER","//SYSUT1 DD DSN=DEMO.INPUT,DISP=SHR","//SYSUT2 DD DSN=DEMO.DAILY,","//          DISP=(NEW,CATLG,DELETE),SPACE=(TRK,(5,2))","//SYSPRINT DD SYSOUT=*","//SYSIN DD DUMMY","//REPORT JOB CLASS=A","//PRINT EXEC PGM=REPORT01","//INPUT DD DSN=DEMO.DAILY,DISP=SHR","//OUTPUT DD SYSOUT=*"].join('\n');
+const hints={Jobs:'One row per JOB card.',Steps:'Direct program and procedure calls in source order.',DDs:'DD allocations, including concatenations and in-stream data.',Links:'Possible cross-job links from NEW with CATLG or KEEP to SHR or OLD. Access direction is unverified.',Review:'Parsing notes for manual review. This tool does not validate JCL syntax.'};
+let report,active,visible,revision=0;
+function show(key){
+  active=key;
+  el('filter').value='';
+  el('hint').textContent=hints[key];
+  el('tabs').replaceChildren(...Object.keys(report).map(k=>{
+    const button=document.createElement('button');
+    button.textContent=k+' · '+report[k].length;
+    button.setAttribute('aria-pressed',k===key);
+    button.onclick=()=>show(k);
+    return button;
+  }));
+  render();
+}
+function render(){
+  const q=el('filter').value.toLowerCase();
+  visible=report[active].filter(row=>Object.values(row).join(' ').toLowerCase().includes(q));
+  const table=el('report');
+  table.replaceChildren();
+  table.parentElement.scrollTop=0;
+  el('csv').disabled=!visible.length;
+  el('count').textContent=(visible.length>500?'Showing 500 of ':'')+visible.length+' rows';
+  if(!visible.length){table.createCaption().textContent='No matching rows';return}
+  const head=table.createTHead().insertRow();
+  for(const key of Object.keys(visible[0])) head.appendChild(document.createElement('th')).textContent=key;
+  const body=table.createTBody();
+  for(const row of visible.slice(0,500)){
+    const tr=body.insertRow();
+    for(const v of Object.values(row)) tr.insertCell().textContent=v;
+  }
+}
+function load(files,label){
+  revision++;
+  report=analyse(files);
+  el('status').textContent=label;
+  show(report.Jobs.length?'Jobs':report.Steps.length?'Steps':'Review');
+}
+el('filter').oninput=render;
+el('run').onclick=()=>load([['Editor',el('source').value]],'Editor results');
+el('demo').onclick=()=>{el('source').value=example;load([['Example',example]],'Example results')};
+el('clear').onclick=()=>{el('source').value='';load([],'Ready');show('Jobs')};
+el('source').oninput=()=>{revision++;el('status').textContent='Edited · analyse to refresh'};
+el('open').onclick=()=>el('files').click();
+el('files').onchange=async e=>{
+  const files=Array.from(e.target.files), ticket=++revision;
+  e.target.value='';
+  if(!files.length)return;
+  el('status').textContent='Reading files…';
+  try{
+    const inputs=await Promise.all(files.map(async f=>[f.name,await f.text()]));
+    if(ticket!==revision)return;
+    el('source').value=inputs.length===1?inputs[0][1]:'';
+    load(inputs,files.length+' file(s) analysed');
+  }catch{if(ticket===revision)el('status').textContent='Read failed · results unchanged'}
+};
+el('csv').onclick=()=>{
+  function escapeCell(value){
+    const s=String(value).replace(/^[\s\uFEFF]*[=+@-]/,"'$&");
+    return '"'+s.replaceAll('"','""')+'"';
+  }
+  const rows=[Object.keys(visible[0]),...visible.map(Object.values)];
+  const csv=rows.map(row=>row.map(escapeCell).join(',')).join('\r\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+  a.download='JCL-'+active+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+el('demo').click();
+</script></html>
